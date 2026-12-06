@@ -23,14 +23,14 @@ final class ZoomWheel {
     boolean positioning;
     private long lastHaptic;
 
-    private final boolean camera16;
+    private final boolean namedSymbols;
 
-    ZoomWheel(HorizontalScrollView scroll, View ticks, SparseIntArray positions, boolean camera16) {
-        this.camera16 = camera16;
+    ZoomWheel(HorizontalScrollView scroll, View ticks, SparseIntArray positions, boolean namedSymbols) {
+        this.namedSymbols = namedSymbols;
         this.scroll = scroll;
         this.ticks = ticks;
         nativePositions = positions;
-        track = (ViewGroup) getObjectField(getObjectField(ticks, (camera16 ? "mViewBinding" : "g")), "a");
+        track = (ViewGroup) getObjectField(getObjectField(ticks, (namedSymbols ? "mViewBinding" : "g")), "a");
     }
 
     boolean install() {
@@ -38,16 +38,16 @@ final class ZoomWheel {
         if (!extension.isEmpty() && !attached()) extension.clear();
         if (!extension.isEmpty() && extension.size() != extraTicks) remove();
         if (!extension.isEmpty() || extraTicks == 0 || track.getChildCount() == 0) return false;
-        int minor = getIntField(ticks, (camera16 ? "mNormalBarResource" : "d"));
-        int major = getIntField(ticks, (camera16 ? "mShortcutBarResource" : "e"));
+        int minor = getIntField(ticks, (namedSymbols ? "mNormalBarResource" : "d"));
+        int major = getIntField(ticks, (namedSymbols ? "mShortcutBarResource" : "e"));
         int spacing = Math.round(4 * scroll.getResources().getDisplayMetrics().density);
         try {
             for (int i = 1; i <= extraTicks; i++) {
                 boolean marker = i % 8 == 0;
-                View tick = (View) callMethod(ticks, (camera16 ? "addBarImageView" : "a"), marker ? major : minor, spacing);
+                View tick = (View) callMethod(ticks, (namedSymbols ? "addBarImageView" : "a"), marker ? major : minor, spacing);
                 extension.add(tick);
                 if (marker) {
-                    if (camera16) callMethod(tick, "setType", 2);
+                    if (namedSymbols) callMethod(tick, "setType", 2);
                     else callMethod(tick, "b");
                 }
             }
@@ -116,7 +116,7 @@ final class ZoomWheel {
 
     void moveHighlight(int x) {
         // Camera 16 has static ticks. Its method named c is an unrelated synthetic bridge.
-        if (!camera16) callMethod(ticks, "c", x);
+        if (!namedSymbols) callMethod(ticks, "c", x);
     }
 
     void remove() {
@@ -136,7 +136,7 @@ final class ZoomWheel {
     }
 
     private void invalidateHaptics() {
-        Object pairs = getObjectField(ticks, (camera16 ? "mBarRangeArray" : "b"));
+        Object pairs = getObjectField(ticks, (namedSymbols ? "mBarRangeArray" : "b"));
         if (pairs instanceof Collection<?> collection) collection.clear();
     }
 }

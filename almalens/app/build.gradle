@@ -10,8 +10,8 @@ android {
         applicationId 'app.almazium.samsunglens'
         minSdk 30
         targetSdk 34
-        versionCode 29
-        versionName '0.16.0'
+        versionCode 30
+        versionName '0.17.0-compat-beta1'
     }
 
     buildFeatures {

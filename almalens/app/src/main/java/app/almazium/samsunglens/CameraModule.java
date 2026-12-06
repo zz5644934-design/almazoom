@@ -21,7 +21,9 @@ import android.view.View;
 import android.widget.HorizontalScrollView;
 
 import java.io.File;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -54,15 +56,18 @@ public final class CameraModule implements IXposedHookLoadPackage {
     private static final String PACKAGE = "com.sec.android.app.camera";
     private static final String GALLERY = "com.sec.android.gallery3d";
     private static final String ZOOM_VIEW = PACKAGE + ".layer.keyscreen.zoom.ZoomView";
-    private static final String SCROLLER_16 = PACKAGE + ".layer.keyscreen.zoom.slider.ZoomSliderView";
+    private static final String NAMED_SLIDER = PACKAGE + ".layer.keyscreen.zoom.slider.ZoomSliderView";
     private static final String INTERFACES = PACKAGE + ".interfaces.";
     private static final String ENGINE = PACKAGE + ".engine.";
-    private boolean camera16;
-    private Object previewing16;
-    private SamsungPreviewSurface surfaceZoom16;
+    private boolean namedSymbols;
+    private Object namedPreviewing;
+    private SamsungPreviewSurface namedSurfaceZoom;
+    private Field namedSliderField;
+    private boolean sliderOnZoom;
+    private SamsungSavingLayout savingLayout;
 
     private String symbol(String obfuscated, String named) {
-        return camera16 ? named : obfuscated;
+        return namedSymbols ? named : obfuscated;
     }
 
     private static int asInt(Object value, int fallback) {
@@ -91,19 +96,20 @@ public final class CameraModule implements IXposedHookLoadPackage {
         return getObjectField(zoom, symbol("a", "mViewBinding"));
     }
 
-    private Object scroller(View zoom) {
-        return camera16 ? getObjectField(binding(zoom), "h") : getObjectField(zoom, "e");
+    private Object scroller(View zoom) throws IllegalAccessException {
+        if (!namedSymbols) return getObjectField(zoom, "e");
+        Object owner = sliderOnZoom ? zoom : binding(zoom);
+        return owner == null ? null : namedSliderField.get(owner);
     }
 
     private void setZoom(Object settings, int zoom) {
         Object key = getStaticObjectField(setting, "ZOOM_VALUE");
-        if (camera16) callMethod(settings, "set", key, zoom);
+        if (namedSymbols) callMethod(settings, "set", key, zoom);
         else callMethod(settings, "V", zoom, key);
     }
 
     private static final int UNIT = 1000;
     private static final int LIMIT = ZoomMath.LIMIT;
-    private static final long LENS_CAMERA_VERSION = 1700043000L;
     private static final String LEGACY_FAST_PREVIEW = "experimental_fast_preview";
     private static final String OPTIONS = "almazium_lens_options";
     private static final String EXTEND_ZOOM = "extend_zoom";
@@ -178,6 +184,26 @@ public final class CameraModule implements IXposedHookLoadPackage {
         findClass("q8.x", loader).getDeclaredField("g");
     }
 
+    private void findNamedSlider(Class<?> zoom, Class<?> scroller) throws ReflectiveOperationException {
+        Class<?> binding = zoom.getDeclaredField("mViewBinding").getType();
+        try {
+            Field field = zoom.getDeclaredField("mZoomSliderView");
+            if (field.getType() != scroller || Modifier.isStatic(field.getModifiers())) {
+                throw new IllegalStateException("Unexpected ZoomView slider type");
+            }
+            namedSliderField = field;
+            sliderOnZoom = true;
+        } catch (NoSuchFieldException missing) {
+            for (Field field : binding.getDeclaredFields()) {
+                if (field.getType() != scroller || Modifier.isStatic(field.getModifiers())) continue;
+                if (namedSliderField != null) throw new NoSuchFieldException("Ambiguous zoom binding slider");
+                namedSliderField = field;
+            }
+            if (namedSliderField == null) throw new NoSuchFieldException("No slider in zoom binding");
+        }
+        namedSliderField.setAccessible(true);
+    }
+
     @Override public void handleLoadPackage(XC_LoadPackage.LoadPackageParam pkg) {
         if (GALLERY.equals(pkg.packageName)) {
             if (GALLERY.equals(pkg.processName)) GalleryHooks.install(pkg.classLoader);
@@ -186,49 +212,29 @@ public final class CameraModule implements IXposedHookLoadPackage {
         if (!PACKAGE.equals(pkg.packageName) || !PACKAGE.equals(pkg.processName)) return;
         ClassLoader loader = pkg.classLoader;
         try {
-            Class<?> slider16 = findClassIfExists(SCROLLER_16, loader);
-            Class<?> key16 = findClassIfExists(INTERFACES + "CameraSettings$Key", loader);
-            camera16 = slider16 != null && key16 != null;
-            setting = camera16 ? key16 : findClass("l9.f0", loader);
-            modeMapping = findClass(symbol("te.l0", PACKAGE + ".util.CameraShootingMode"), loader);
-            resolutionMapping = findClass(symbol("te.c0", INTERFACES + "Resolution"), loader);
             Class<?> camera = findClass(PACKAGE + ".Camera", loader);
-            if (camera16) {
-                camera.getDeclaredMethod("getCameraSettings");
-                camera.getDeclaredMethod("getLayerManager");
-                Class<?> zoom = findClass(ZOOM_VIEW, loader);
-                zoom.getDeclaredField("mViewBinding");
-                zoom.getDeclaredMethod("showZoomSlider", int.class);
-                previewing16 = getStaticObjectField(findClass(ENGINE + "interfaces.Engine$State", loader), "PREVIEWING");
-                try {
-                    surfaceZoom16 = new SamsungPreviewSurface();
-                } catch (ReflectiveOperationException | LinkageError | RuntimeException unavailable) {
-                    XposedBridge.log("AlmaZoom PREVIEW_SURFACE_UNAVAILABLE " + unavailable);
-                }
-            } else {
-                verifyProfile(loader, camera);
-            }
-            XposedBridge.log("AlmaZoom " + BuildConfig.VERSION_NAME + " CAMERA_PROFILE_READY "
-                    + (camera16 ? "16" : "17"));
-            try {
-                Class<?> haptic = findClass(symbol("l9.o", INTERFACES + "CameraContext$HapticPattern"), loader);
-                sliderTick = getStaticObjectField(haptic, "SLIDER");
-                majorTick = getStaticObjectField(haptic, "ZOOM_SLIDER_LARGE_TICK");
-                findMethodBestMatch(camera, symbol("o0", "playHaptic"), haptic);
-            } catch (LinkageError | RuntimeException unavailable) {
-                sliderTick = null;
-                majorTick = null;
-            }
             findAndHookMethod(camera, "onResume", new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) throws Throwable {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
                     Activity activity = (Activity) p.thisObject;
-                    if (activity.getPackageManager().getPackageInfo(PACKAGE, 0).getLongVersionCode()
-                            != LENS_CAMERA_VERSION) return;
                     if (!photoHooksAttempted) {
                         photoHooksAttempted = true;
-                        installPhotoHooks(loader);
-                        installWheelHooks(loader);
-
+                        String build = cameraBuild(activity);
+                        try {
+                            initializeProfile(loader, camera);
+                            installPhotoHooks(loader);
+                            if (photoHookReady) installWheelHooks(loader);
+                            if (photoHookReady && wheelHookReady) {
+                                XposedBridge.log("AlmaZoom " + BuildConfig.VERSION_NAME + " CAMERA_PROFILE_READY "
+                                        + build + " symbols=" + (namedSymbols ? "named" : "obfuscated")
+                                        + " saving=" + savingLayout);
+                            } else {
+                                XposedBridge.log("AlmaZoom " + BuildConfig.VERSION_NAME + " CAMERA_PROFILE_UNAVAILABLE "
+                                        + build + " jpeg=" + photoHookReady + " wheel=" + wheelHookReady);
+                            }
+                        } catch (Throwable error) {
+                            XposedBridge.log("AlmaZoom " + BuildConfig.VERSION_NAME + " CAMERA_PROFILE_UNAVAILABLE "
+                                    + build + " " + error);
+                        }
                     }
                     if (!photoHookReady || !wheelHookReady) return;
                     if (current != null) current.stop();
@@ -250,13 +256,60 @@ public final class CameraModule implements IXposedHookLoadPackage {
                 }
             });
         } catch (Throwable error) {
-            XposedBridge.log("AlmaZoom " + BuildConfig.VERSION_NAME + " CAMERA_PROFILE_UNAVAILABLE " + error);
+            XposedBridge.log("AlmaZoom " + BuildConfig.VERSION_NAME + " CAMERA_PROFILE_UNAVAILABLE model="
+                    + android.os.Build.MODEL + " " + error);
+        }
+    }
+
+    private void initializeProfile(ClassLoader loader, Class<?> camera) throws ReflectiveOperationException {
+        Class<?> namedSlider = findClassIfExists(NAMED_SLIDER, loader);
+        Class<?> namedKey = findClassIfExists(INTERFACES + "CameraSettings$Key", loader);
+        namedSymbols = namedSlider != null && namedKey != null;
+        setting = namedSymbols ? namedKey : findClass("l9.f0", loader);
+        modeMapping = findClass(symbol("te.l0", PACKAGE + ".util.CameraShootingMode"), loader);
+        resolutionMapping = findClass(symbol("te.c0", INTERFACES + "Resolution"), loader);
+        if (namedSymbols) {
+            camera.getDeclaredMethod("getCameraSettings");
+            camera.getDeclaredMethod("getLayerManager");
+            for (String key : new String[]{"ZOOM_VALUE", "BACK_CAMERA_RESOLUTION", "HEIF",
+                    "MOTION_PHOTO", "QUICK_TAKE_RECORDING_STATUS"}) {
+                namedKey.getDeclaredField(key);
+            }
+            Class<?> zoom = findClass(ZOOM_VIEW, loader);
+            findNamedSlider(zoom, namedSlider);
+            zoom.getDeclaredMethod("showZoomSlider", int.class);
+            namedPreviewing = getStaticObjectField(findClass(ENGINE + "interfaces.Engine$State", loader), "PREVIEWING");
+            try {
+                namedSurfaceZoom = new SamsungPreviewSurface();
+            } catch (ReflectiveOperationException | LinkageError | RuntimeException unavailable) {
+                XposedBridge.log("AlmaZoom PREVIEW_SURFACE_UNAVAILABLE " + unavailable);
+            }
+        } else {
+            verifyProfile(loader, camera);
+        }
+        try {
+            Class<?> haptic = findClass(symbol("l9.o", INTERFACES + "CameraContext$HapticPattern"), loader);
+            sliderTick = getStaticObjectField(haptic, "SLIDER");
+            majorTick = getStaticObjectField(haptic, "ZOOM_SLIDER_LARGE_TICK");
+            findMethodBestMatch(camera, symbol("o0", "playHaptic"), haptic);
+        } catch (LinkageError | RuntimeException unavailable) {
+            sliderTick = null;
+            majorTick = null;
+        }
+    }
+
+    private static String cameraBuild(Activity activity) {
+        try {
+            var info = activity.getPackageManager().getPackageInfo(PACKAGE, 0);
+            return "camera=" + info.versionName + " (" + info.getLongVersionCode() + ") model=" + android.os.Build.MODEL;
+        } catch (android.content.pm.PackageManager.NameNotFoundException unavailable) {
+            return "camera=unknown model=" + android.os.Build.MODEL;
         }
     }
 
     private void installWheelHooks(ClassLoader loader) {
         try {
-            Class<?> scroller = findClass(symbol("y9.g", SCROLLER_16), loader);
+            Class<?> scroller = findClass(symbol("y9.g", NAMED_SLIDER), loader);
             findAndHookMethod(scroller, "onScrollChange", View.class, int.class, int.class,
                     int.class, int.class, new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam p) {
@@ -328,7 +381,9 @@ public final class CameraModule implements IXposedHookLoadPackage {
         }
     }
 
-    private void installPhotoHooks(ClassLoader loader) {
+    private void installPhotoHooks(ClassLoader loader) throws ReflectiveOperationException {
+        Class<?> scanner = findClass(SamsungSavingLayout.MODULE + "PostSavingModuleScanFile", loader);
+        savingLayout = SamsungSavingLayout.resolve(loader, scanner);
         try {
             Class<?> captureInfo = findClass(symbol("q8.l", ENGINE + "interfaces.CaptureInfo"), loader);
             Class<?> controller = findClass(symbol("q8.m0", ENGINE + "capture.SingleCaptureController"), loader);
@@ -375,7 +430,7 @@ public final class CameraModule implements IXposedHookLoadPackage {
                     rememberShot(p.args[0], currentCaptureFactor());
                 }
             });
-            installPostProcessingHooks(loader, captureManager, captureType);
+            installPostProcessingHooks(loader, captureManager, captureType, scanner);
             findAndHookMethod(saveTask, symbol("g", "insertToDb"), ContentValues.class, new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam p) {
                     if (shots.isEmpty()) return;
@@ -386,7 +441,7 @@ public final class CameraModule implements IXposedHookLoadPackage {
                         CropShot shot = pendingShot(stamp);
                         trace(stamp, "INSERT_TO_DB", "pending=" + (shot != null)
                                 + " finalPostProcessing=" + (shot != null && shot.finalPostProcessing));
-                        if (shot == null || (camera16 && shot.finalPostProcessing)) return;
+                        if (shot == null || (namedSymbols && shot.finalPostProcessing)) return;
                         File file = new File((String) callMethod(p.thisObject, symbol("d", "getFilePath")));
                         JpegCrop.Result crop = cropForPublication(stamp, file, "SAVE_TASK");
                         if (crop == null) return;
@@ -413,17 +468,20 @@ public final class CameraModule implements IXposedHookLoadPackage {
         }
     }
 
-    private void installPostProcessingHooks(ClassLoader loader, Class<?> manager, Class<?> captureType) {
-        Class<?> scanner = findClass("com.samsung.android.camera.core2.processor.postSaving.module."
-                + "PostSavingModuleScanFile", loader);
-        Class<?> validation = findClass("com.samsung.android.camera.core2.processor.postSaving.module."
-                + "PostSavingModuleValidationCheck", loader);
-        Class<?> savingInfo = findClass("com.samsung.android.camera.core2.container.SavingInfoContainer"
-                + (camera16 ? "" : "$SavingInfo"), loader);
-        findAndHookMethod(manager, symbol("f", "getOutputFilePath"), captureType, long.class, new XC_MethodHook() {
+    private void installPostProcessingHooks(ClassLoader loader, Class<?> manager, Class<?> captureType,
+                                            Class<?> scanner) {
+        Class<?> validation = findClass(SamsungSavingLayout.MODULE + "PostSavingModuleValidationCheck", loader);
+        SamsungSavingLayout layout = savingLayout;
+        Class<?> savingInfo = layout.infoClass(loader);
+        boolean legacy = layout == SamsungSavingLayout.LEGACY;
+        Class<?> outputType = legacy ? findClass(ENGINE + "interfaces.InternalCaptureManager$PictureSavingType",
+                loader) : captureType;
+        String outputMethod = legacy ? "createNewOutputFilePath" : symbol("f", "getOutputFilePath");
+        findAndHookMethod(manager, outputMethod, outputType, long.class, new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam p) {
                 long stamp = (Long) p.args[1];
                 if (pendingShot(stamp) == null || p.hasThrowable()) return;
+                if (legacy && !"JPEG".equals(name(p.args[0]))) return;
                 File output = finalOutputFile(p.getResult());
                 trace(stamp, "OUTPUT_PATH", name(p.args[0]) + " -> " + leaf(p.getResult()));
                 if (output != null) {
@@ -433,21 +491,20 @@ public final class CameraModule implements IXposedHookLoadPackage {
                 }
             }
         });
-        if (!camera16) {
+        if (layout.draft != null) {
             // Samsung writes a draft (<name>_temp.jpg in a private folder) right after the shutter and the gallery shows it
             // until the processed photo replaces it. Crop it right away with the same factor, so the framing does not
             // jump from 100x to the zoom that was actually used.
-            Class<?> draftWriter = findClass("com.samsung.android.camera.core2.processor.postSaving.module."
-                    + "PostSavingModuleDraftWrite", loader);
+            Class<?> draftWriter = findClass(SamsungSavingLayout.MODULE + "PostSavingModuleDraftWrite", loader);
             findAndHookMethod(draftWriter, "runModule", savingInfo, new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam p) {
                     if (p.hasThrowable()) return;
                     try {
                         Object info = p.args[0];
-                        if (!"MAIN".equals(name(getObjectField(info, "a")))) return;
-                        File finalFile = (File) getObjectField(info, "c");
+                        if (!layout.isMain(info)) return;
+                        File finalFile = (File) getObjectField(info, layout.file);
                         Long stamp = finalFile == null ? null : postOutputs.get(finalFile);
-                        Object draft = getObjectField(info, "d");
+                        Object draft = getObjectField(info, layout.draft);
                         trace(stamp == null ? 0L : stamp, "DRAFT_WRITTEN", "final=" + leaf(finalFile)
                                 + " draft=" + leaf(draft) + " matched=" + (stamp != null));
                         if (stamp == null || !(draft instanceof java.nio.file.Path path)) return;
@@ -462,22 +519,21 @@ public final class CameraModule implements IXposedHookLoadPackage {
             @Override protected void beforeHookedMethod(MethodHookParam p) {
                 if (postOutputs.isEmpty()) return;
                 Object info = p.args[0];
-                if (!camera16 && !"MAIN".equals(name(getObjectField(info, "a")))) return;
-                File file = (File) getObjectField(info, "c");
+                if (!layout.isMain(info)) return;
+                File file = (File) getObjectField(info, layout.file);
                 Long stamp = file == null ? null : postOutputs.get(file);
                 if (stamp != null) setAdditionalInstanceField(info, "almaFinalStamp", stamp);
             }
         });
-        if (camera16) {
-            Class<?> writer = findClass("com.samsung.android.camera.core2.processor.postSaving.module."
-                    + "PostSavingModuleImageWrite", loader);
+        if (layout == SamsungSavingLayout.FLAT) {
+            Class<?> writer = findClass(SamsungSavingLayout.MODULE + "PostSavingModuleImageWrite", loader);
             findAndHookMethod(writer, "runModule", savingInfo, new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam p) {
                     if (p.hasThrowable() || postOutputs.isEmpty()
                             || getBooleanField(p.thisObject, "mIsDraft")) return;
                     Object extra = getObjectField(p.thisObject, "mExtraSavingInfoContainer");
                     Object info = extra == null ? p.args[0] : extra;
-                    File file = (File) getObjectField(info, "c");
+                    File file = (File) getObjectField(info, layout.file);
                     if (file == null) return;
                     Long stamp = postOutputs.get(file);
                     if (stamp == null) {
@@ -487,11 +543,7 @@ public final class CameraModule implements IXposedHookLoadPackage {
                     if (stamp == null) return;
                     JpegCrop.Result crop = cropForPublication(stamp, file, "SAMSUNG_FINAL_WRITE");
                     if (crop == null) return;
-                    if (getObjectField(info, "g") instanceof ContentValues values) {
-                        values.put("width", crop.width());
-                        values.put("height", crop.height());
-                        values.put("_size", file.length());
-                    }
+                    updatePublishedDimensions(info, layout, file, crop);
                     setAdditionalInstanceField(info, "almaCroppedBeforeScan", stamp);
                 }
             });
@@ -500,10 +552,11 @@ public final class CameraModule implements IXposedHookLoadPackage {
         findAndHookMethod(scanner, "runModule", savingInfo, new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam p) {
                 if (shots.isEmpty() && postOutputs.isEmpty()) return;
-                if (camera16 && getObjectField(p.thisObject, "mExtraSavingInfoContainer") != null) return;
+                if (layout == SamsungSavingLayout.FLAT
+                        && getObjectField(p.thisObject, "mExtraSavingInfoContainer") != null) return;
                 Object info = p.args[0];
-                if (!camera16 && !"MAIN".equals(name(getObjectField(info, "a")))) return;
-                File file = (File) getObjectField(info, "c");
+                if (!layout.isMain(info)) return;
+                File file = (File) getObjectField(info, layout.file);
                 if (file == null) return;
                 Long stamp = postOutputs.remove(file);
                 trace(stamp == null ? 0L : stamp, "SCAN_FILE", leaf(file) + " matched=" + (stamp != null));
@@ -516,20 +569,34 @@ public final class CameraModule implements IXposedHookLoadPackage {
                 if (stamp == null && validatedStamp instanceof Long original) stamp = original;
                 if (stamp == null) return;
                 JpegCrop.Result crop = cropForPublication(stamp, file, "SAMSUNG_FINAL_SCAN");
-                if (crop != null) p.setObjectExtra("almaPublishedStamp", stamp);
+                if (crop != null) {
+                    updatePublishedDimensions(info, layout, file, crop);
+                    p.setObjectExtra("almaPublishedStamp", stamp);
+                }
             }
 
             @Override protected void afterHookedMethod(MethodHookParam p) {
                 if (p.getObjectExtra("almaPublishedStamp") instanceof Long stamp) {
-                    String result = camera16
-                            ? "scanComplete=" + getBooleanField(p.args[0], "k")
-                            : "uriPresent=" + (getObjectField(p.args[0], "k") instanceof Uri);
+                    String result = switch (layout) {
+                        case FLAT -> "scanComplete=" + getBooleanField(p.args[0], "k");
+                        case NESTED -> "uriPresent=" + (getObjectField(p.args[0], "k") instanceof Uri);
+                        case LEGACY -> "uriPresent=" + (getObjectField(p.args[0], "secMpUri") instanceof Uri);
+                    };
                     trace(stamp, "SAMSUNG_SCAN_RETURNED", result + " ok=" + !p.hasThrowable());
-                    if (getObjectField(p.args[0], "c") instanceof File published) ProcessingMarker.clear(published);
+                    if (getObjectField(p.args[0], layout.file) instanceof File published) ProcessingMarker.clear(published);
                     hideProcessing();
                 }
             }
         });
+    }
+
+    private static void updatePublishedDimensions(Object info, SamsungSavingLayout layout, File file,
+                                                  JpegCrop.Result crop) {
+        if (getObjectField(info, layout.values) instanceof ContentValues values) {
+            values.put("width", crop.width());
+            values.put("height", crop.height());
+            values.put("_size", file.length());
+        }
     }
 
     static File finalOutputFile(Object result) {
@@ -614,6 +681,9 @@ public final class CameraModule implements IXposedHookLoadPackage {
 
     private Object jpegSaveImage(Object task) {
         Object image = getObjectField(task, symbol("b", "mPictureSavingInfo"));
+        if (savingLayout == SamsungSavingLayout.LEGACY) {
+            return "JPEG".equals(name(getObjectField(image, "mType"))) ? image : null;
+        }
         return "SINGLE_CAPTURE".equals(name(getObjectField(image, symbol("f", "mCaptureType"))))
                 && "JPEG".equals(name(getObjectField(image, symbol("b", "mImageFileFormat"))))
                 ? image : null;
@@ -667,7 +737,7 @@ public final class CameraModule implements IXposedHookLoadPackage {
     private boolean ordinaryResolution(Object cameraSettings) {
         if (cameraSettings == null) return false;
         int resolution = readSetting(cameraSettings, "BACK_CAMERA_RESOLUTION");
-        Size size = camera16
+        Size size = namedSymbols
                 ? (Size) callMethod(callStaticMethod(resolutionMapping, "getResolution", resolution), "getSize")
                 : (Size) callStaticMethod(resolutionMapping, "v0", resolution);
         return size != null && size.getWidth() > 0 && size.getHeight() > 0
@@ -779,7 +849,7 @@ public final class CameraModule implements IXposedHookLoadPackage {
             engine = getObjectField(presenter, symbol("b", "mEngine"));
             if (engine == null) { hide(); return; }
             // The capture request can be queued after preview has entered its capture state.
-            boolean previewing = camera16 ? Boolean.TRUE.equals(callMethod(engine, "isCurrentState", previewing16))
+            boolean previewing = namedSymbols ? Boolean.TRUE.equals(callMethod(engine, "isCurrentState", namedPreviewing))
                     : "PREVIEWING".equals(name(getObjectField(engine, "B")));
             if (!previewing) return;
             if (!view.isShown() && digitalZoom == null) { hideZoom(); return; }
@@ -818,7 +888,7 @@ public final class CameraModule implements IXposedHookLoadPackage {
                     ? visibleCropFactor : 1f;
         }
 
-        private void updateWheel() {
+        private void updateWheel() throws IllegalAccessException {
             if (wheelFaulted() || !wheelHookReady || engine == null || zoomView == null) return;
             Object candidate = scroller(zoomView);
             if (!(candidate instanceof HorizontalScrollView scroll)) return;
@@ -835,11 +905,11 @@ public final class CameraModule implements IXposedHookLoadPackage {
                 disableDigitalZoom();
                 return;
             }
-            if (wheel == null) wheel = new ZoomWheel(scroll, tickView, nativePositions, camera16);
+            if (wheel == null) wheel = new ZoomWheel(scroll, tickView, nativePositions, namedSymbols);
             if (wheel.hardwareMaximum() <= 0 || wheel.hardwareMaximum() >= LIMIT) return;
             View preview = findPreview();
             if (!supportsPreviewCrop(preview)) {
-                if (camera16 && preview != null && !reportedMissingPreviewBuffer) {
+                if (namedSymbols && preview != null && !reportedMissingPreviewBuffer) {
                     reportedMissingPreviewBuffer = true;
                     XposedBridge.log("AlmaZoom " + BuildConfig.VERSION_NAME + " PREVIEW_BUFFER_UNAVAILABLE");
                 }
@@ -873,7 +943,7 @@ public final class CameraModule implements IXposedHookLoadPackage {
         }
 
         private boolean sliderVisible(HorizontalScrollView scroll) {
-            return camera16 ? scroll.isShown()
+            return namedSymbols ? scroll.isShown()
                     : Integer.valueOf(View.VISIBLE).equals(callMethod(scroll, "getSliderLayoutVisibility"));
         }
 
@@ -983,7 +1053,7 @@ public final class CameraModule implements IXposedHookLoadPackage {
                 return;
             }
             stockLabels.show(binding, selected.base(), format(selected.ratio()),
-                    formatCompact(selected.ratio()), camera16);
+                    formatCompact(selected.ratio()), namedSymbols);
             visibleCropFactor = factor;
             pendingUntil = 0;
         }
@@ -1040,11 +1110,13 @@ public final class CameraModule implements IXposedHookLoadPackage {
         private View findPreview() {
             Object controller = getObjectField(activity, symbol("f", "mPreviewManager"));
             if (controller == null) return null;
-            if (camera16) {
+            if (namedSymbols) {
                 Object holder = getObjectField(controller, "mPreviewSurfaceManager");
                 if (holder == null) return null;
                 Object candidate = getObjectField(holder, "mSurfaceView");
-                return candidate instanceof SurfaceView view && usable(view) ? view : null;
+                if (candidate instanceof SurfaceView view && usable(view)) return view;
+                Object texture = getObjectField(holder, "mTextureView");
+                return texture instanceof TextureView view && usable(view) ? view : null;
             }
             Object holder = getObjectField(controller, "g");
             if (holder != null) {
@@ -1064,13 +1136,15 @@ public final class CameraModule implements IXposedHookLoadPackage {
         }
 
         private boolean supportsPreviewCrop(View preview) {
-            return camera16 ? surfaceZoom16 != null && preview instanceof SurfaceView surface
-                    && surfaceZoom16.supports(surface) : PreviewCrop.supported(preview);
+            if (namedSymbols && preview instanceof SurfaceView surface) {
+                return namedSurfaceZoom != null && namedSurfaceZoom.supports(surface);
+            }
+            return PreviewCrop.supported(preview);
         }
 
         private boolean applyCrop(View preview, float factor) throws Exception {
             if (!supportsPreviewCrop(preview)) return false;
-            if (camera16) return surfaceZoom16.apply((SurfaceView) preview, factor);
+            if (namedSymbols && preview instanceof SurfaceView surface) return namedSurfaceZoom.apply(surface, factor);
             if (previewCrop == null || previewCrop.view != preview) {
                 if (previewCrop != null) previewCrop.restore();
                 previewCrop = new PreviewCrop(preview);
@@ -1093,8 +1167,8 @@ public final class CameraModule implements IXposedHookLoadPackage {
 
         private void clearPreviewCrop() {
             visibleCropFactor = 1f;
-            if (surfaceZoom16 != null) {
-                try { surfaceZoom16.restore(); }
+            if (namedSurfaceZoom != null) {
+                try { namedSurfaceZoom.restore(); }
                 catch (ReflectiveOperationException | RuntimeException error) { log(error); }
             }
             if (previewCrop != null) {

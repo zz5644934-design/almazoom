@@ -10,7 +10,11 @@ import android.util.TypedValue;
 import android.view.ViewGroup;
 import android.widget.TextView;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 
 import static de.robv.android.xposed.XposedHelpers.getIntField;
@@ -18,16 +22,30 @@ import static de.robv.android.xposed.XposedHelpers.getObjectField;
 
 final class StockZoomLabels {
     private final Map<TextView, Label> active = new IdentityHashMap<>();
+    private Class<?> namedBindingType;
+    private Field namedReadout;
+    private final List<Field> namedShortcuts = new ArrayList<>();
 
-    void show(Object zoomBinding, int nativeZoom, String ratio, String compact, boolean camera16) {
+    void show(Object zoomBinding, int nativeZoom, String ratio, String compact, boolean namedSymbols) {
+        if (zoomBinding == null) {
+            restore();
+            return;
+        }
         Map<TextView, String> targets = new IdentityHashMap<>();
-        Object display = field(zoomBinding, camera16 ? "l" : "m");
-        TextView readout = text(field(display, camera16 ? "mViewBinding" : "i"), "b");
-        if (readout != null) targets.put(readout, camera16 ? ratio : ratio + " ×");
+        if (namedSymbols && zoomBinding.getClass() != namedBindingType) resolveNamedBinding(zoomBinding.getClass());
+        Object display = namedSymbols ? bindingChild(zoomBinding, namedReadout) : field(zoomBinding, "m");
+        TextView readout = text(field(display, namedSymbols ? "mViewBinding" : "i"), "b");
+        if (readout != null) targets.put(readout, namedSymbols ? ratio : ratio + " ×");
         int maximumPreset = Math.round(nativeZoom / 1000f) * 1000;
-        collect(targets, field(zoomBinding, camera16 ? "d" : "e"), maximumPreset, compact, camera16);
-        collect(targets, field(zoomBinding, "c"), maximumPreset, compact, camera16);
-        collect(targets, field(zoomBinding, "j"), maximumPreset, compact, camera16);
+        if (namedSymbols) {
+            for (Field shortcut : namedShortcuts) {
+                collect(targets, bindingChild(zoomBinding, shortcut), maximumPreset, compact, true);
+            }
+        } else {
+            collect(targets, field(zoomBinding, "e"), maximumPreset, compact, false);
+            collect(targets, field(zoomBinding, "c"), maximumPreset, compact, false);
+            collect(targets, field(zoomBinding, "j"), maximumPreset, compact, false);
+        }
 
         active.entrySet().removeIf(entry -> {
             if (targets.containsKey(entry.getKey())) return false;
@@ -43,6 +61,25 @@ final class StockZoomLabels {
             }
             label.show(target.getValue(), view != readout);
         }
+    }
+
+    private void resolveNamedBinding(Class<?> binding) {
+        namedBindingType = binding;
+        namedReadout = null;
+        namedShortcuts.clear();
+        for (Field field : binding.getDeclaredFields()) {
+            if (Modifier.isStatic(field.getModifiers())) continue;
+            switch (field.getType().getSimpleName()) {
+                case "ZoomTextView" -> namedReadout = field;
+                case "ZoomLensShortcutListView", "ZoomShortcutListView", "ZoomLensListView" ->
+                        namedShortcuts.add(field);
+                default -> { }
+            }
+        }
+    }
+
+    private static Object bindingChild(Object binding, Field child) {
+        return child == null ? null : field(binding, child.getName());
     }
 
     void restore() {
@@ -73,27 +110,27 @@ final class StockZoomLabels {
         return value instanceof TextView view ? view : null;
     }
 
-    private static void collect(Map<TextView, String> targets, Object child, int maximum, String ratio, boolean camera16) {
+    private static void collect(Map<TextView, String> targets, Object child, int maximum, String ratio, boolean namedSymbols) {
         if (!(child instanceof View view)) return;
         switch (view.getClass().getSimpleName()) {
             case "ZoomShortcutButton" -> {
-                if (zoomValue(view, camera16 ? "mValue" : "b") != maximum) return;
-                if (camera16 && view instanceof TextView button) {
+                if (zoomValue(view, namedSymbols ? "mValue" : "b") != maximum) return;
+                if (namedSymbols && view instanceof TextView button) {
                     add(targets, button, ratio);
-                } else if (!camera16) {
+                } else if (!namedSymbols) {
                     add(targets, text(field(view, "a"), "a"), ratio);
                 }
             }
             case "ZoomLensShortcutButton" -> {
-                if (zoomValue(view, camera16 ? "mZoomValue" : "e") == maximum) addLensLabels(targets, field(view, camera16 ? "mViewBinding" : "a"), ratio);
+                if (zoomValue(view, namedSymbols ? "mZoomValue" : "e") == maximum) addLensLabels(targets, field(view, namedSymbols ? "mViewBinding" : "a"), ratio);
             }
             case "ZoomLensTextButton" -> {
-                if (zoomValue(view, camera16 ? "mDisplayZoomValue" : "q") == maximum) addLensLabels(targets, field(view, camera16 ? "mViewBinding" : "k"), ratio);
+                if (zoomValue(view, namedSymbols ? "mDisplayZoomValue" : "q") == maximum) addLensLabels(targets, field(view, namedSymbols ? "mViewBinding" : "k"), ratio);
             }
             default -> {
                 if (view instanceof ViewGroup group) {
                     for (int i = 0; i < group.getChildCount(); i++) {
-                        collect(targets, group.getChildAt(i), maximum, ratio, camera16);
+                        collect(targets, group.getChildAt(i), maximum, ratio, namedSymbols);
                     }
                 }
             }

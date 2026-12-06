@@ -1,3 +1,10 @@
+# 0.17.0-compat-beta1
+
+- Select Samsung Camera hooks by available symbols and the JPEG saving layout.
+- Resolve the named zoom slider and labels by binding type across Camera 15.0, 16.0 and 16.5.
+- Report the Camera version, model and selected saving layout when hooks become ready.
+- The compatible signatures were checked against seven Samsung-signed APKs. Device testing is pending.
+
 # 0.16.0
 
 Zoom only. The module is now just the zoom; the visual extras of 0.14-0.15 are switched off.
