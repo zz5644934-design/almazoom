@@ -24,7 +24,7 @@ Targets Xiaomi Camera **6.3.007270.1 (630072701)** on Android 13 or later. Phone
 
 ## Install
 
-1. Install the [AlmaZoom APK](https://github.com/zz5644934-design/almazoom/releases/download/v1.1.3-beta5/AlmaZoom-v1.1.3-beta5.apk).
+1. Install the APK for your Samsung Camera version. Use [AlmaZoom 0.16.0](https://github.com/zz5644934-design/almazoom/releases/tag/v0.16.0) for Camera 17.0.00.43 or [beta 5](https://github.com/zz5644934-design/almazoom/releases/tag/v1.1.3-beta5) for Camera 16.0.00.66.
 2. Enable **AlmaZoom** in Vector and set its scope to **Samsung Camera** (`com.sec.android.app.camera`).
 3. Fully close Samsung Camera and reopen it. In **Photo**, use the rear camera and JPEG, such as the standard 12 MP setting with HEIF off.
 4. Open the zoom slider and scroll past the stock limit. The magnifier in Camera's quick controls toggles extended zoom.
